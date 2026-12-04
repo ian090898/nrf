@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/mitchellh/mapstructure"
 
 	"github.com/free5gc/nrf/internal/logger"
@@ -172,7 +173,9 @@ func (s *Server) HTTPRegisterNFInstance(c *gin.Context) {
 		return
 	}
 
-	if nfprofile.NfInstanceId != nfInstanceID {
+	pathID, pathErr := uuid.Parse(nfInstanceID)
+	bodyID, bodyErr := uuid.Parse(nfprofile.NfInstanceId)
+	if pathErr != nil || bodyErr != nil || pathID.Version() != 4 || bodyID.Version() != 4 || pathID != bodyID {
 		problemDetail := &models.ProblemDetails{
 			Title:  "Malformed request syntax",
 			Status: http.StatusBadRequest,
@@ -182,7 +185,7 @@ func (s *Server) HTTPRegisterNFInstance(c *gin.Context) {
 		return
 	}
 
-	s.Processor().HandleNFRegisterRequest(c, &nfprofile, requestBody)
+	s.Processor().HandleNFRegisterRequest(c, &nfprofile)
 }
 
 // UpdateNFInstance - Update NF Instance profile

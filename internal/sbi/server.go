@@ -58,15 +58,19 @@ func NewServer(nrf ServerNrf, tlsKeyLogPath string) (*Server, error) {
 		logger.InitLog.Errorf("Initialize HTTP server failed: %v", err)
 		return nil, err
 	}
-	if err = s.configureOAuthMutualTLS(); err != nil {
+	if err = s.configureMutualTLS(); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Server) configureOAuthMutualTLS() error {
+func (s *Server) configureMutualTLS() error {
 	cfg := s.Config()
-	if !cfg.GetOAuth() || cfg.GetSbiScheme() != "https" {
+	if cfg.GetRegistrationAuthMode() == "mtls" && cfg.GetSbiScheme() != "https" {
+		return fmt.Errorf("registrationAuthMode=mtls requires HTTPS")
+	}
+	// Preserve the existing HTTPS+OAuth mTLS listener policy in legacy mode.
+	if cfg.GetSbiScheme() != "https" || (cfg.GetRegistrationAuthMode() != "mtls" && !cfg.GetOAuth()) {
 		return nil
 	}
 
@@ -88,8 +92,9 @@ func (s *Server) configureOAuthMutualTLS() error {
 	}
 	s.httpServer.TLSConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	s.httpServer.TLSConfig.ClientCAs = clientCAs
+	s.httpServer.TLSConfig.MinVersion = tls.VersionTLS12
 
-	logger.InitLog.Info("NRF OAuth mTLS enabled: require and verify client certificates")
+	logger.InitLog.Info("NRF mTLS listener enabled; registration ownership enforcement depends on registrationAuthMode")
 	return nil
 }
 
@@ -119,7 +124,8 @@ func (s *Server) applyService() {
 
 	discoveryRoutes := s.getNfDiscoveryRoutes()
 	discoveryGroup := s.router.Group(factory.NrfDiscResUriPrefix)
-	discAuthCheck := util.NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName_NNRF_DISC)
+	discAuthCheck := util.NewRouterAuthorizationCheck(
+		models.Nrf_NFMgmt_ServiceName_NNRF_DISC, s.Config().GetSbiUri()+factory.NrfDiscResUriPrefix)
 	discoveryGroup.Use(func(c *gin.Context) {
 		discAuthCheck.Check(c, s.Context())
 	})
@@ -132,7 +138,8 @@ func (s *Server) applyService() {
 
 	managementRoutes := s.getNfManagementRoute()
 	managementGroup := s.router.Group(factory.NrfNfmResUriPrefix)
-	managementAuthCheck := util.NewRouterAuthorizationCheck(models.Nrf_NFMgmt_ServiceName_NNRF_NFM)
+	managementAuthCheck := util.NewRouterAuthorizationCheck(
+		models.Nrf_NFMgmt_ServiceName_NNRF_NFM, s.Config().GetSbiUri()+factory.NrfNfmResUriPrefix)
 	managementGroup.Use(func(c *gin.Context) {
 		managementAuthCheck.Check(c, s.Context())
 	})
@@ -165,7 +172,7 @@ func (s *Server) startServer(wg *sync.WaitGroup) {
 	case "http":
 		err = s.httpServer.ListenAndServe()
 	case "https":
-		// Mutual TLS for OAuth is configured in configureOAuthMutualTLS().
+		// Mutual TLS is configured independently of OAuth in configureMutualTLS().
 		err = s.httpServer.ListenAndServeTLS(
 			cfg.GetNrfCertPemPath(),
 			cfg.GetNrfPrivKeyPath())

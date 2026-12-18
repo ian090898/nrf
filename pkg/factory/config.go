@@ -40,6 +40,13 @@ const (
 	NrfBootstrappingPrefix       = "/bootstrapping"
 )
 
+// Heart-beat defaults (TS 29.510 clause 5.2.2.3.2), in seconds except the factor.
+const (
+	NrfDefaultHeartbeatTimer         = 10
+	NrfDefaultHeartbeatSuspendFactor = 2
+	NrfDefaultHeartbeatDropDelay     = 3600
+)
+
 type Config struct {
 	Info          *Info          `yaml:"info" valid:"required"`
 	Configuration *Configuration `yaml:"configuration" valid:"required"`
@@ -59,7 +66,34 @@ func (c *Config) Validate() (bool, error) {
 	}
 
 	result, err := govalidator.ValidateStruct(c)
-	return result, appendInvalid(err)
+	if err != nil {
+		return result, appendInvalid(err)
+	}
+	// After the range checks, so an out-of-range timer is reported as such.
+	if err := c.validateHeartbeatDropDelay(); err != nil {
+		return false, err
+	}
+	return result, nil
+}
+
+// validateHeartbeatDropDelay rejects a dropDelay at or below the suspension deadline, which would
+// deregister instances the moment they are suspended. govalidator.Errors is what ReadConfig expects.
+func (c *Config) validateHeartbeatDropDelay() error {
+	if !c.IsHeartbeatEnforced() {
+		return nil
+	}
+	dropDelay := c.GetHeartbeatDropDelay()
+	deadline := c.GetHeartbeatSuspendDeadline()
+	if dropDelay > deadline {
+		return nil
+	}
+	if hb := c.Configuration.Heartbeat; hb == nil || hb.DropDelay == 0 {
+		return govalidator.Errors{fmt.Errorf("heartbeat dropDelay defaults to %ds, which does not exceed "+
+			"the suspension deadline timer*suspendFactor (%ds): set dropDelay above it", dropDelay, deadline)}
+	}
+	return govalidator.Errors{fmt.Errorf(
+		"heartbeat dropDelay (%ds) must exceed the suspension deadline timer*suspendFactor (%ds)",
+		dropDelay, deadline)}
 }
 
 type Info struct {
@@ -76,8 +110,18 @@ type Configuration struct {
 	Metrics         *Metrics       `yaml:"metrics,omitempty" valid:"optional"`
 	MongoDBName     string         `yaml:"MongoDBName" valid:"required"`
 	MongoDBUrl      string         `yaml:"MongoDBUrl" valid:"required"`
+	Heartbeat       *Heartbeat     `yaml:"heartbeat,omitempty" valid:"optional"`
 	DefaultPlmnId   models.PlmnId  `yaml:"DefaultPlmnId" valid:"required"`
 	ServiceNameList []string       `yaml:"serviceNameList,omitempty" valid:"required"`
+}
+
+// Heartbeat configures the NF Heart-Beat procedure (TS 29.510 clause 5.2.2.3.2): an instance silent for
+// Timer * SuspendFactor seconds is SUSPENDED, then deregistered DropDelay later. Enforce false stops both.
+type Heartbeat struct {
+	Enforce       *bool `yaml:"enforce,omitempty" valid:"optional"`
+	Timer         int   `yaml:"timer,omitempty" valid:"optional,range(1|3600)"`
+	SuspendFactor int   `yaml:"suspendFactor,omitempty" valid:"optional,range(2|10)"`
+	DropDelay     int   `yaml:"dropDelay,omitempty" valid:"optional,range(60|604800)"`
 }
 
 type Logger struct {
@@ -87,7 +131,9 @@ type Logger struct {
 }
 
 func (c *Configuration) validate() (bool, error) {
-	if c.NfInstanceId == "" {
+	// OAuth-enabled NRF identity is resolved during context initialization so
+	// it can be recovered from an existing NRF certificate URI SAN.
+	if c.NfInstanceId == "" && (c.Sbi == nil || !c.Sbi.OAuth) {
 		c.NfInstanceId = uuid.New().String()
 	}
 
@@ -150,7 +196,8 @@ func (c *Config) GetNfInstanceId() string {
 		return c.Configuration.NfInstanceId
 	}
 
-	if err := uuid.Validate(nfInstanceId); err != nil {
+	id, err := uuid.Parse(nfInstanceId)
+	if err != nil || id.Version() != 4 {
 		logger.CfgLog.Errorf("Env var \"%s\" is not a valid uuid, "+
 			"fallback on configuration nfInstanceId : %s", NrfDefaultNfInstanceIdEnvVar, c.Configuration.NfInstanceId)
 		return c.Configuration.NfInstanceId
@@ -166,14 +213,23 @@ type Sbi struct {
 	RegisterIPv4 string `yaml:"registerIPv4,omitempty" valid:"host,optional"`
 	// IP that is serviced or registered at another NRF.
 	// IPv6Addr  string `yaml:"ipv6Addr,omitempty"`
-	BindingIPv4 string `yaml:"bindingIPv4,omitempty" valid:"host,required"` // IP used to run the server in the node.
-	Port        int    `yaml:"port,omitempty" valid:"port,optional"`
-	Cert        *Cert  `yaml:"cert,omitempty" valid:"optional"`
-	RootCert    *Cert  `yaml:"rootcert,omitempty" valid:"optional"`
-	OAuth       bool   `yaml:"oauth,omitempty" valid:"optional"`
+	// IP used to run the server in the node.
+	BindingIPv4          string `yaml:"bindingIPv4,omitempty" valid:"host,required"`
+	Port                 int    `yaml:"port,omitempty" valid:"port,optional"`
+	Cert                 *Cert  `yaml:"cert,omitempty" valid:"optional"`
+	RootCert             *Cert  `yaml:"rootcert,omitempty" valid:"optional"`
+	NfCertBasePath       string `yaml:"nfCertBasePath,omitempty" valid:"optional"`
+	OAuth                bool   `yaml:"oauth,omitempty" valid:"optional"`
+	RegistrationAuthMode string `yaml:"registrationAuthMode,omitempty" valid:"optional"`
 }
 
 func (s *Sbi) validate() (bool, error) {
+	if s.RegistrationAuthMode != "" && s.RegistrationAuthMode != "legacy" && s.RegistrationAuthMode != "mtls" {
+		return false, govalidator.Errors{fmt.Errorf("registrationAuthMode must be legacy or mtls")}
+	}
+	if s.RegistrationAuthMode == "mtls" && s.Scheme != "https" {
+		return false, govalidator.Errors{fmt.Errorf("registrationAuthMode=mtls requires sbi.scheme=https")}
+	}
 	result, err := govalidator.ValidateStruct(s)
 	return result, appendInvalid(err)
 }
@@ -209,8 +265,9 @@ func (m *Metrics) validate() (bool, error) {
 }
 
 type Cert struct {
-	Pem string `yaml:"pem,omitempty" valid:"type(string),minstringlength(1),required"`
-	Key string `yaml:"key,omitempty" valid:"type(string),minstringlength(1),required"`
+	Verify bool   `yaml:"verify,omitempty" valid:"type(bool)"`
+	Pem    string `yaml:"pem,omitempty" valid:"type(string),minstringlength(1),required"`
+	Key    string `yaml:"key,omitempty" valid:"type(string),minstringlength(1),required"`
 }
 
 func (c *Cert) validate() (bool, error) {
@@ -379,6 +436,20 @@ func (c *Config) GetSbiUri() string {
 	return c.GetSbiScheme() + "://" + c.GetSbiRegisterAddr()
 }
 
+// GetRegistrationAuthMode defaults to legacy to preserve existing HTTP deployments.
+func (c *Config) GetRegistrationAuthMode() string {
+	if c == nil {
+		return "legacy"
+	}
+	c.RLock()
+	defer c.RUnlock()
+	if c.Configuration != nil && c.Configuration.Sbi != nil &&
+		c.Configuration.Sbi.RegistrationAuthMode == "mtls" {
+		return "mtls"
+	}
+	return "legacy"
+}
+
 func (c *Config) GetOAuth() bool {
 	c.RLock()
 	defer c.RUnlock()
@@ -397,6 +468,9 @@ func (c *Config) GetNrfCertPemPath() string {
 func (c *Config) GetCertBasePath() string {
 	c.RLock()
 	defer c.RUnlock()
+	if c.Configuration != nil && c.Configuration.Sbi != nil && c.Configuration.Sbi.NfCertBasePath != "" {
+		return c.Configuration.Sbi.NfCertBasePath
+	}
 	dir, _ := filepath.Split(c.GetNrfCertPemPath())
 	return dir
 }
@@ -545,4 +619,65 @@ func (c *Config) GetPingTimeout() time.Duration {
 		return 2 * time.Second
 	}
 	return *c.Configuration.PingTimeout
+}
+
+// IsHeartbeatEnforced reports whether the NRF suspends and drops silent instances. Defaults to true.
+func (c *Config) IsHeartbeatEnforced() bool {
+	c.RLock()
+	defer c.RUnlock()
+	if hb := c.Configuration.Heartbeat; hb != nil && hb.Enforce != nil {
+		return *hb.Enforce
+	}
+	return true
+}
+
+// GetHeartbeatTimer returns the heart-beat interval in seconds the NRF assigns to every NF, whatever it
+// proposes (TS 29.510 clause 5.2.2.3.2).
+func (c *Config) GetHeartbeatTimer() int {
+	c.RLock()
+	defer c.RUnlock()
+	if hb := c.Configuration.Heartbeat; hb != nil && hb.Timer > 0 {
+		return hb.Timer
+	}
+	return NrfDefaultHeartbeatTimer
+}
+
+// GetHeartbeatSuspendFactor returns how many intervals may be missed before an instance is SUSPENDED.
+// range(2|10) keeps the deadline longer than the interval, as TS 29.510 clause 5.2.2.3.2 requires.
+func (c *Config) GetHeartbeatSuspendFactor() int {
+	c.RLock()
+	defer c.RUnlock()
+	if hb := c.Configuration.Heartbeat; hb != nil && hb.SuspendFactor > 0 {
+		return hb.SuspendFactor
+	}
+	return NrfDefaultHeartbeatSuspendFactor
+}
+
+// GetHeartbeatSuspendDeadline returns how long, in seconds, an instance may stay silent before
+// it is SUSPENDED.
+func (c *Config) GetHeartbeatSuspendDeadline() int {
+	return c.GetHeartbeatTimer() * c.GetHeartbeatSuspendFactor()
+}
+
+// GetHeartbeatDropDelay returns how long, in seconds, an instance may stay SUSPENDED before it is
+// deregistered. Validate keeps it above the suspension deadline.
+func (c *Config) GetHeartbeatDropDelay() int {
+	c.RLock()
+	defer c.RUnlock()
+	if hb := c.Configuration.Heartbeat; hb != nil && hb.DropDelay > 0 {
+		return hb.DropDelay
+	}
+	return NrfDefaultHeartbeatDropDelay
+}
+
+// GetTLSVerify controls outgoing SBI server certificate verification.
+// Configuration is read before traffic starts; omitted verify retains false.
+func (c *Config) GetTLSVerify() bool {
+	if c == nil {
+		return false
+	}
+	c.RLock()
+	defer c.RUnlock()
+	return c.Configuration != nil && c.Configuration.Sbi != nil &&
+		c.Configuration.Sbi.Cert != nil && c.Configuration.Sbi.Cert.Verify
 }

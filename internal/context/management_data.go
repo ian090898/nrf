@@ -514,7 +514,7 @@ func setUriListByFilter(filter bson.M, uriList *[]NotificationTarget, seen map[s
 			TargetNfInstanceID: subscr.ReqNfInstanceId,
 			SubscriptionContext: models.Nrf_NFMgmt_SubscriptionContext{
 				SubscriptionId: subscr.SubscriptionId,
-				SubscrCond:      subscr.SubscrCond,
+				SubscrCond:     subscr.SubscrCond,
 			},
 		})
 	}

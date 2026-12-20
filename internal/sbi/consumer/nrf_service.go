@@ -43,12 +43,10 @@ func (s *nnrfService) getNFManagementClient(uri string) *NFMgmt.APIClient {
 	return client
 }
 
+// SendNFStatusNotify sends a Subscribe/Notify notification without an OAuth access token.
 func (s *nnrfService) SendNFStatusNotify(
-	ctx context.Context,
-	notification_event models.Nrf_NFMgmt_NotificationEventType,
-	nfInstanceUri string,
 	url string,
-	nfProfile *models.Nrf_NFMgmt_NFProfile,
+	data models.Nrf_NFMgmt_NotificationData,
 ) *models.ProblemDetails {
 	logger.ConsumerLog.Infoln("SendNFStatusNotify")
 
@@ -63,20 +61,12 @@ func (s *nnrfService) SendNFStatusNotify(
 	s.nfMngmntMu.RLock()
 	defer s.nfMngmntMu.RUnlock()
 
-	notifcationData := models.Nrf_NFMgmt_NotificationData{
-		Event:         notification_event,
-		NfInstanceUri: nfInstanceUri,
-	}
-	if nfProfile != nil {
-		notifcationData.NfProfile = nfProfile
-	}
-
 	request := &NFMgmt.CreateSubscriptionOnNFStatusEventRequest{
-		RequestBody: &notifcationData,
+		RequestBody: &data,
 	}
 
 	_, err := client.SubscriptionsCollectionApi.CreateSubscriptionOnNFStatusEvent(
-		ctx, url, request)
+		context.Background(), url, request)
 	if err != nil {
 		logger.NfmLog.Infof("Notify fail: %v", err)
 		problemDetails := &models.ProblemDetails{

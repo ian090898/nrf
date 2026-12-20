@@ -648,7 +648,7 @@ func (p *Processor) UpdateSubscriptionProcedure(subscriptionID string, patchJSON
 	collName := "Subscriptions"
 	filter := bson.M{"subscriptionId": subscriptionID}
 
-	if err := storeProfilePatch(filter, currentJSON, patchedJSON, nfStatusPatched(patchJSON)); err != nil {
+	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
 		return nil
 	} else {
 		if response, err1 := mongoapi.RestfulAPIGetOne(collName, filter); err1 == nil {
@@ -878,7 +878,7 @@ func (p *Processor) UpdateNFInstanceProcedure(
 		logger.NfmLog.Errorf("UpdateNFInstanceProcedure record heart-beat err: %+v", err)
 	}
 
-	if err := mongoapi.RestfulAPIJSONPatch(collName, filter, patchJSON); err != nil {
+	if err := storeProfilePatch(filter, currentJSON, patchedJSON, nfStatusPatched(patchJSON)); err != nil {
 		// A profile deregistered since the first read fails the patch too; the NF must see 404.
 		if current, getErr := mongoapi.RestfulAPIGetOne(collName, filter); getErr == nil && current == nil {
 			logger.NfmLog.Warnf("NFProfile[%s] not found", nfInstanceID)

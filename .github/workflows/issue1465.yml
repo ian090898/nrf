@@ -1,0 +1,26 @@
+name: NRF 1465 MongoDB
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  mongo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:7
+        ports: ['27017:27017']
+    env:
+      NRF_ISSUE1389_MONGO_URI: mongodb://127.0.0.1:27017
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+      - name: Exercise registration and conditional deregistration
+        run: |
+          set -eo pipefail
+          go test -count=3 -v ./internal/sbi/processor -run '^TestNFListSingleSourceMongo$' | tee /tmp/test.log
+          grep -F -- '--- PASS: TestNFListSingleSourceMongo/stale_deregistration' /tmp/test.log
